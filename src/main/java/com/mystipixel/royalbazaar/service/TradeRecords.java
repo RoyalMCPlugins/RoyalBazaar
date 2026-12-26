@@ -695,14 +695,28 @@ final class TradeRecords {
                     if (!elsewhere.isEmpty() && live(loaded.handle()) != null && profiles.isHolding(owner.player(), owner.profile())) {
                         Long last = last(oneInventory && notes.supported() ? notes.read(owner.player()) : null);
                         List<Long> ids = elsewhere.stream().map(TradeStore.Row::id).toList();
+                        boolean paid = oneInventory && !again.containsKey(owner) && showsAll(loaded.purse(), elsewhere);
                         write("mark trades of another server", () -> {
-                            database.trades().seenElsewhere(ids, last);
+                            database.trades().seenElsewhere(ids, last, paid);
                             return null;
                         }, done -> next.run());     // before their next trade puts a higher number in the note
                     } else {
                         next.run();
                     }
                 }, db.mainThread());
+    }
+
+    // Whether a purse is what it was after the last of these trades, each of which began with what the one before left,
+    // and not also what it was at a point before that. Then their coins have moved and are saved.
+    private boolean showsAll(double purse, List<TradeStore.Row> rows) {
+        for (int i = 1; i < rows.size(); i++) {
+            if (!same(rows.get(i).purse(), rows.get(i - 1).purse() + rows.get(i - 1).change())) {
+                return false;
+            }
+        }
+        TradeStore.Row newest = rows.getLast();
+        return same(purse, newest.purse() + newest.change())
+                && rows.stream().noneMatch(row -> row.unsure() || row.items() == Items.STORAGE_ASKED || same(purse, row.purse()));
     }
 
     private void settled(Profiles.Owner owner) {

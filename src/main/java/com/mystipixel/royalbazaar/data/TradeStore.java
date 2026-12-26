@@ -247,12 +247,13 @@ public final class TradeStore {
 
     /**
      * The player has an inventory of another server here now, so their purse no longer tells that server anything.
-     * {@code last} is the newest trade the inventory has, or null when unknown.
+     * {@code last} is the newest trade the inventory has, or null when unknown; {@code paid} is whether the purse they
+     * came with shows that the coins of all of them have moved.
      */
-    public void seenElsewhere(Collection<Long> ids, Long last) throws SQLException {
+    public void seenElsewhere(Collection<Long> ids, Long last, boolean paid) throws SQLException {
         db.inTransaction(tx -> {
             try (PreparedStatement ps = tx.connection().prepareStatement("UPDATE rb_trade_moves SET unsure = 1,"
-                    + " in_inventory = COALESCE(in_inventory, ?) WHERE id = ?")) {
+                    + " in_inventory = COALESCE(in_inventory, ?)" + (paid ? ", paid = 1" : "") + " WHERE id = ?")) {
                 for (long id : ids) {
                     if (last == null) {
                         ps.setNull(1, java.sql.Types.INTEGER);

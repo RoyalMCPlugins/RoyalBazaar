@@ -438,6 +438,62 @@ class TradeRecordsTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"true,1", "true,2", "false,1", "false,2"})
+    void whoTradesOnOnAnotherServerNeedsNoAnswer(boolean saved, int trades) throws SQLException {
+        world.use("two");
+        world.use("one");
+        world.failSaves = !saved;
+        for (int i = 0; i < trades; i++) {
+            world.bazaar.sell(world.player, OrderWorld.WHEAT, 10);
+            world.drain();
+        }
+        double after = saved ? world.purse().coins : 5000;
+        world.crashOnly("one");
+        world.failSaves = false;
+        world.use("two");
+        world.at = "two";
+        world.join();
+        world.drain();
+        double before = world.purse().coins;
+        assertTrue(before > 5000);
+        world.bazaar.sell(world.player, OrderWorld.WHEAT, 5);
+        world.drain();
+        double sold = world.purse().coins - before;
+        assertTrue(sold > 0);
+        world.hop("one");
+        for (int i = 0; i < 8; i++) {
+            world.secondEverywhere();
+            world.drainEverywhere();
+        }
+        assertHas(100 - (saved ? 10 * trades : 0) - 5, after + sold, (saved ? trades : 0) + 1);
+        assertEquals(List.of(), world.database.trades().checks(world.id));
+    }
+
+    @Test
+    void aTradeThatWasNotPaidIsStillAskedAboutAfterALaterOne() throws SQLException {
+        world.use("two");
+        world.use("one");
+        world.bazaar.sell(world.player, OrderWorld.WHEAT, 10);
+        stored();
+        world.economyThrows = true;
+        world.mainWork.removeFirst().run();
+        world.economyThrows = false;
+        assertEquals(5000, world.purse().coins);
+        world.drain();
+        world.bazaar.sell(world.player, OrderWorld.WHEAT, 20);
+        world.drain();
+        assertTrue(world.purse().coins > 5000);
+        world.crashOnly("one");
+        world.use("two");
+        world.at = "two";
+        world.join();
+        world.drain();
+        world.hop("one");
+        world.pass(8);
+        assertEquals(1, world.database.trades().checks(world.id).size());
+    }
+
+    @ParameterizedTest
     @CsvSource({"true", "false"})
     void itemsAreBackInTheStorageOnlyOnceTheTradeIsOffTheRecord(boolean refused) throws SQLException {
         world.sellFromSack(50);

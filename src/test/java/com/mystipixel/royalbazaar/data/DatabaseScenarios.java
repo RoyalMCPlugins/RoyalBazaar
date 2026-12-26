@@ -901,8 +901,8 @@ abstract class DatabaseScenarios {
         assertTrue(b.trades().openElsewhere("b", player, since));
         assertFalse(b.trades().openElsewhere("a", player, since));
 
-        b.trades().seenElsewhere(List.of(first, second), first);
-        b.trades().seenElsewhere(List.of(first, second), 0L);
+        b.trades().seenElsewhere(List.of(first, second), first, false);
+        b.trades().seenElsewhere(List.of(first, second), 0L, false);
         rows = a.trades().open(player, profile);
         assertEquals(List.of(true, false), rows.stream().map(TradeStore.Row::inInventory).toList(), "the first look counts");
         a.trades().close(List.of(first, second));
