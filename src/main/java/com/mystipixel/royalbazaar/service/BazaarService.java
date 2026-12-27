@@ -4,6 +4,7 @@ import com.mystipixel.royalbazaar.config.CategoryConfig;
 import com.mystipixel.royalbazaar.config.PluginConfig;
 import com.mystipixel.royalbazaar.data.BazaarDatabase;
 import com.mystipixel.royalbazaar.data.BazaarDatabase.TradeOutcome;
+import com.mystipixel.royalbazaar.data.TradeStore;
 import com.mystipixel.royalbazaar.hooks.EconGuardHook;
 import com.mystipixel.royalbazaar.hooks.EcoHook;
 import com.mystipixel.royalbazaar.hooks.VaultHook;
@@ -23,6 +24,7 @@ import com.mystipixel.royalcommon.storage.DbExecutor;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 
+import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -33,7 +35,6 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -43,17 +44,19 @@ import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.LongConsumer;
 import java.util.function.LongFunction;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
+import java.util.function.Predicate;
 import java.util.function.ToDoubleFunction;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
  * The buy/sell flow. Starts on the main thread and completes there a tick or two later. Order: resolve,
- * quote, EconGuard veto, funds/items check, take the money (buy) or the items (sell), apply the market
- * impact in one database transaction, then deliver the items (buy) or the money (sell). When a later step
- * fails, the earlier ones are reversed: a refused buy is refunded, a refused sale gets its items back, and
- * a sale whose payment fails is taken back out of the market.
+ * quote, EconGuard veto, funds/items check, apply the market impact in one database transaction, then move
+ * money and items in one tick. If they can't move any more by then (the player left, changed profile, spent the
+ * money or moved the items), the trade is taken back out of the market. {@link TradeRecords} keeps it on record
+ * until both are saved. Items from another plugin's storage are removed after the transaction, before the payment.
  */
 public final class BazaarService {
 
@@ -77,24 +80,26 @@ public final class BazaarService {
     private volatile TradeGate gate = TradeGate.OPEN;
     private Profiles profiles = Profiles.NONE;
     private Sacks sacks = Sacks.NONE;
-    // where a former coop member's things went, for a sale of theirs that is refused only after that
-    private final Map<Place, Move> movedOn = new HashMap<>();
     private final SkyblockSave saver;
+    private final TradeRecords records;
     // one trade (or sell-all run) per player at a time, so a double click can't spend the same quote twice
     private final BusyGuard<UUID> busy = new BusyGuard<>();
+    private static final long OWED_RETRY_MS = 60_000;
+    // players who didn't have all the coins they owe, and when to look again
+    private record Owing(Player player, long at) {
+    }
+
+    private final Map<UUID, Owing> owing = new HashMap<>();
+    // players who get their returns once their trade slot is free
+    private final Map<UUID, Player> toDeliver = new HashMap<>();
     private volatile boolean closed;
     // removals other plugins' storages haven't answered yet; main thread, also the lock for stopped
     private final Set<StorageTake> storageTakes = new HashSet<>();
     private boolean stopped;
+    private long keepRetryMillis = 5_000;
+    // main thread
+    private final List<Unkept> unkept = new ArrayList<>();
     private long storageTimeoutMillis = 30_000;
-
-    private static final long MOVE_REMEMBERED_MS = 10 * 60 * 1000L;
-
-    private record Place(UUID player, UUID profile) {
-    }
-
-    private record Move(UUID from, UUID fromProfile, Player to, UUID toProfile, long at) {
-    }
 
     public BazaarService(MarketManager market, BazaarDatabase database, DbExecutor db, PriceRefresher prices,
                          VaultHook vault, EcoHook eco, EconGuardHook guard, PluginConfig config,
@@ -113,6 +118,13 @@ public final class BazaarService {
                          VaultHook vault, EcoHook eco, EconGuardHook guard, PluginConfig config,
                          MessageManager messages, Logger logger, ToDoubleFunction<UUID> spreadModifier,
                          SkyblockSave saver) {
+        this(market, database, db, prices, vault, eco, guard, config, messages, logger, spreadModifier, saver,
+                System::currentTimeMillis);
+    }
+
+    BazaarService(MarketManager market, BazaarDatabase database, DbExecutor db, PriceRefresher prices,
+                  VaultHook vault, EcoHook eco, EconGuardHook guard, PluginConfig config, MessageManager messages,
+                  Logger logger, ToDoubleFunction<UUID> spreadModifier, SkyblockSave saver, LongSupplier clock) {
         this.market = market;
         this.database = database;
         this.db = db;
@@ -126,6 +138,8 @@ public final class BazaarService {
         this.logger = logger;
         this.spreadModifier = spreadModifier;
         this.saver = saver;
+        this.records = new TradeRecords(database, db, market, vault, saver, logger, prices::accept, this::deliverReturns,
+                clock);
     }
 
     public PluginConfig config() {
@@ -140,6 +154,50 @@ public final class BazaarService {
     /** Where a player's profile is read from. Set once in onEnable. */
     public void profiles(Profiles source) {
         this.profiles = source;
+        records.profiles(source);
+    }
+
+    /** Where a trade's number is kept with the inventory, and this server's name. Set once in onEnable. */
+    public void notes(SavedNotes notes, String serverId) {
+        records.notes(notes, serverId);
+    }
+
+    /** This start of the server, as the records of trades and order hand-overs name it. */
+    String run() {
+        return records.run();
+    }
+
+    /**
+     * The player has an inventory: they joined, or changed profile. Settles trades the server did not finish. Call
+     * before anything else can change their purse; {@code unsaved} when they were online before the plugin started.
+     */
+    void loaded(Player player, boolean unsaved) {
+        records.loaded(player, unsaved);
+    }
+
+    /** A former coop member's things are about to go elsewhere, their inventory included. */
+    void changingHands(UUID player, UUID profile) {
+        records.changingHands(player, profile);
+    }
+
+    /**
+     * Staff answer a question about a trade: whether it happened. Database thread. Returns whose trade it was, who may
+     * then have something to be delivered, or null when there is no such question.
+     */
+    UUID decide(String id, boolean done) throws SQLException {
+        TradeStore.Check check = database.trades().decide(id, done);
+        return check == null ? null : check.player();
+    }
+
+    /** What staff have to decide about a player's trades. Completes on the main thread. */
+    public CompletableFuture<List<TradeStore.Check>> checks(UUID player) {
+        return db.submit("read open trades of " + player, () -> database.trades().checks(player))
+                .whenCompleteAsync((found, failure) -> { }, db.mainThread());
+    }
+
+    /** Every tick, on the main thread. */
+    public void watchPurses() {
+        records.watch();
     }
 
     /** What a sell-all can sell besides the inventory. Set once in onEnable. */
@@ -150,6 +208,17 @@ public final class BazaarService {
     /** Where a sell-all takes from unless the button says otherwise. */
     public SellSource sellAllSource() {
         return config.sellAllIncludesSacks() ? SellSource.BOTH : SellSource.INVENTORY;
+    }
+
+    /** Why the player can't trade, order or collect at this moment, or null: which profile they are on isn't known. */
+    String notReady(UUID player) {
+        if (!profiles.notReady(player)) {
+            return !records.busy(player) ? null
+                    : messages.get("trade.reasons.settling", "Your last trades are still being checked. Try again in a moment.");
+        }
+        return profiles.closed(player)
+                ? messages.get("trade.reasons.profiles-closed", "The bazaar is closed right now. Please tell the server staff.")
+                : messages.get("trade.reasons.profile-loading", "Your profile is still loading. Try again in a moment.");
     }
 
     /** Whether a trade of this player is still going through. */
@@ -172,9 +241,9 @@ public final class BazaarService {
         return gate.allows(player, side, itemId);
     }
 
-    void tell(Player player, TradeSide side, String itemId, long qty, double total) {
+    void tell(Player player, UUID profile, TradeSide side, String itemId, long qty, double total) {
         try {
-            tradeListener.traded(player, side, itemId, qty, total);
+            tradeListener.traded(player, profile, side, itemId, qty, total);
         } catch (RuntimeException | LinkageError e) {
             // the trade is done; a listener's mistake must not make it look failed
             logger.log(Level.WARNING, "Telling other plugins about a bazaar trade failed", e);
@@ -197,9 +266,28 @@ public final class BazaarService {
                 .whenCompleteAsync((flow, failure) -> { }, db.mainThread());
     }
 
-    /** The player's newest trades. Completes on the main thread. */
+    /** The player's newest trades on every profile, for staff. Completes on the main thread. */
     public CompletableFuture<List<BazaarDatabase.LoggedTrade>> history(UUID player, int limit, int offset) {
-        return slowReads.submit("read trades of " + player, () -> database.history(player, limit, offset))
+        return history(player, null, limit, offset);
+    }
+
+    /**
+     * The player's own newest trades on the profile they are on. Completes on the main thread; with null, after
+     * telling the player, when that isn't known, and silently when they have left it by then.
+     */
+    public CompletableFuture<List<BazaarDatabase.LoggedTrade>> ownHistory(Player player, int limit) {
+        UUID id = player.getUniqueId();
+        String wait = notReady(id);
+        if (wait != null) {
+            messages.send(player, "trade.failed", "&c{reason}", Map.of("reason", wait));
+            return CompletableFuture.completedFuture(null);
+        }
+        UUID profile = profiles.active(id);
+        return history(id, profile, limit, 0).thenApply(trades -> profiles.isOn(id, profile) ? trades : null);
+    }
+
+    private CompletableFuture<List<BazaarDatabase.LoggedTrade>> history(UUID player, UUID profile, int limit, int offset) {
+        return slowReads.submit("read trades of " + player, () -> database.history(player, profile, limit, offset))
                 .whenCompleteAsync((trades, failure) -> { }, db.mainThread());
     }
 
@@ -239,6 +327,8 @@ public final class BazaarService {
     /** Refuses new trades; trades already started still finish. For onDisable. */
     public void close() {
         closed = true;
+        retryKeeping(job -> true);
+        records.close();
     }
 
     /**
@@ -343,7 +433,7 @@ public final class BazaarService {
 
     /** The listed item {@code stack} is one of, or null. Scans every listing, so don't call it per tick. */
     public String listingOf(ItemStack stack) {
-        if (stack == null || stack.getType().isAir()) {
+        if (stack == null || stack.isEmpty()) {
             return null;
         }
         for (MarketItem item : market.all()) {
@@ -405,11 +495,32 @@ public final class BazaarService {
         return player.getServer().getPlayer(player.getUniqueId());
     }
 
+    // as live, but also null when they are no longer on the profile a trade began on: that one's inventory and
+    // purse are out of reach until they are back on it
+    private Player live(Player player, UUID profile) {
+        Player now = live(player);
+        return now != null && profiles.isOn(now.getUniqueId(), profile) ? now : null;
+    }
+
+    // as above, for handing over items: what a dead player is given is gone once they respawn
+    private Player receiving(Player player, UUID profile) {
+        Player now = live(player, profile);
+        return now == null || now.isDead() ? null : now;
+    }
+
     // null when the player may start a trade, which then holds their busy slot
     private TradeResult refuseStart(Player player, TradeSide side, String itemId) {
         if (closed) {
             return TradeResult.fail(TradeResult.Status.ERROR, side, itemId,
                     messages.get("trade.reasons.closed", "The bazaar is closing. Please try again shortly."));
+        }
+        String wait = notReady(player.getUniqueId());
+        if (wait != null) {
+            return TradeResult.fail(TradeResult.Status.ERROR, side, itemId, wait);
+        }
+        if (player.isDead()) {
+            return TradeResult.fail(TradeResult.Status.ERROR, side, itemId,
+                    messages.get("trade.reasons.dead", "You can't trade while you are dead."));
         }
         if (!gate.allows(player, side, itemId)) {
             return TradeResult.fail(TradeResult.Status.CANCELLED, side, itemId, "");
@@ -496,52 +607,113 @@ public final class BazaarService {
 
         double charge = fill == amount ? cost
                 : vault.charge(PricingEngine.buyCost(curve, quoted, fill) * terms.markup());
-        if (!vault.withdraw(player, charge)) {
-            return failed(TradeResult.Status.INSUFFICIENT_FUNDS, TradeSide.BUY, itemId,
-                    messages.get("trade.reasons.payment-failed", "Payment failed."));
-        }
-
         long qty = fill;
         UUID buyer = player.getUniqueId();
-        return db.submit("buy " + itemId, () -> database.trade(curve, TradeSide.BUY, qty, quoted, buyer, charge))
+        UUID profile = profiles.active(buyer);
+        TradeStore.Begin begin = records.begin(player, false);
+        return db.submit("buy " + itemId,
+                        () -> database.trade(curve, TradeSide.BUY, qty, quoted, buyer, profile, charge, begin))
                 .handleAsync((outcome, failure) -> outcome, db.mainThread())
-                .thenCompose(outcome -> finishBuy(player, curve, maxStack, qty, charge, outcome));
+                .thenCompose(outcome -> finishBuy(player, profile, curve, maxStack, qty, charge, begin, outcome));
     }
 
     // main thread; outcome is null when the transaction failed
-    private CompletableFuture<TradeResult> finishBuy(Player player, Curve curve, int maxStack, long qty,
-                                                     double charge, TradeOutcome outcome) {
+    private CompletableFuture<TradeResult> finishBuy(Player player, UUID profile, Curve curve, int maxStack, long qty,
+                                                     double charge, TradeStore.Begin begin, TradeOutcome outcome) {
         String itemId = curve.id();
+        String notDone = messages.get("trade.reasons.failed-refunded",
+                "The trade didn't go through. Your money has been returned.");
         if (outcome == null || !outcome.ok()) {
-            refund(player, charge, itemId);
             if (outcome != null) {
                 prices.accept(outcome.row());
             }
-            return CompletableFuture.completedFuture(refusal(TradeSide.BUY, itemId, outcome,
-                    messages.get("trade.reasons.failed-refunded", "The trade didn't go through. Your money has been returned.")));
+            return CompletableFuture.completedFuture(refusal(TradeSide.BUY, itemId, outcome, notDone));
         }
         prices.accept(outcome.row());
-        Player buyer = live(player);
-        if (buyer == null) {
-            // an offline player's inventory isn't saved again, so take the trade back instead of delivering
-            return undo(curve, TradeSide.BUY, qty, outcome.logId()).thenApply(ignored -> {
-                refund(player, charge, itemId);
-                return TradeResult.fail(TradeResult.Status.ERROR, TradeSide.BUY, itemId,
-                        messages.get("trade.reasons.failed-refunded", "The trade didn't go through. Your money has been returned."));
-            });
+        TradeRecords.Open trade = records.opened(outcome.logId(), player, profile, TradeSide.BUY, itemId, qty, charge, begin);
+        return orTakenBack(trade, curve, () -> carryOutBuy(player, trade, curve, maxStack, notDone));
+    }
+
+    // whatever fails before anything has moved, the trade must not stay in the market
+    private CompletableFuture<TradeResult> orTakenBack(TradeRecords.Open trade, Curve curve,
+                                                       Supplier<CompletableFuture<TradeResult>> rest) {
+        try {
+            return rest.get();
+        } catch (RuntimeException | LinkageError failure) {
+            if (records.untouched(trade)) {
+                records.takeBack(trade, curve, () -> { });
+            }
+            throw failure;
         }
-        giveItems(buyer, itemId, maxStack, (int) qty);
-        // so a crash before the next autosave can't keep the money paid and lose the items, or the reverse
-        saver.saveNowAsync(buyer.getUniqueId());
-        recordLocally(buyer, itemId, TradeSide.BUY, qty, charge);
+    }
+
+    private CompletableFuture<TradeResult> carryOutBuy(Player player, TradeRecords.Open trade, Curve curve, int maxStack,
+                                                       String notDone) {
+        String itemId = trade.itemId;
+        UUID profile = trade.profile;
+        long qty = trade.qty;
+        double charge = trade.coins;
+        Player buyer = receiving(player, profile);
+        if (buyer == null || !records.moving(trade, buyer)) {
+            return takeBack(trade, curve, TradeResult.fail(TradeResult.Status.ERROR, TradeSide.BUY, itemId, notDone));
+        }
+        boolean paid;
+        try {
+            paid = vault.withdraw(buyer, charge);
+        } catch (RuntimeException | LinkageError unclear) {
+            records.unclear(trade, false);
+            throw unclear;
+        }
+        if (!paid) {
+            return takeBack(trade, curve, TradeResult.fail(TradeResult.Status.INSUFFICIENT_FUNDS, TradeSide.BUY, itemId,
+                    messages.get("trade.reasons.payment-failed", "Payment failed.")));
+        }
+        try {
+            giveItems(buyer, itemId, maxStack, (int) qty);
+        } finally {
+            records.moved(trade);
+        }
+        recordLocally(buyer, profile, itemId, TradeSide.BUY, qty, charge);
         return CompletableFuture.completedFuture(TradeResult.ok(TradeSide.BUY, itemId, qty, charge));
     }
 
-    private void refund(Player player, double amount, String itemId) {
-        if (!vault.deposit(player, amount)) {
-            logger.severe("Could not refund " + amount + " to " + player.getName() + " (" + player.getUniqueId()
-                    + ") for a bazaar buy of " + itemId + " that did not go through. Pay it back by hand.");
+    private CompletableFuture<TradeResult> takeBack(TradeRecords.Open trade, Curve curve, TradeResult result) {
+        return records.takeBack(trade, curve, () -> { }).thenApply(done -> result);
+    }
+
+    // Pays into the purse of the profile the trade began on. While that one isn't active, or the player is away and
+    // nobody can tell whose purse an offline payment ends up in, the coins are kept for it. False if the economy refused.
+    private boolean pay(TradeRecords.Open trade, Player player) {
+        if (trade.profile == null || live(player, trade.profile) != null) {
+            Player now = live(player);
+            boolean paid;
+            try {
+                records.moving(trade, now == null ? player : now);
+            } catch (RuntimeException | LinkageError economy) {
+                logger.log(Level.WARNING, "The economy doesn't answer; the coins of a sale are kept for " + player.getName()
+                        + ".", economy);
+                keepPay(trade, player, false);
+                return true;
+            }
+            try {
+                paid = vault.deposit(player, trade.coins);
+            } catch (RuntimeException | LinkageError unclear) {
+                records.unclear(trade, true);
+                throw unclear;
+            }
+            if (paid) {
+                records.moved(trade);
+            }
+            return paid;
         }
+        keepPay(trade, player, true);
+        return true;
+    }
+
+    private void keepPay(TradeRecords.Open trade, Player player, boolean deliver) {
+        records.kept(trade);
+        keep(new Unkept(player, List.of(BazaarDatabase.PendingReturn.ofCoins(trade.itemId, trade.coins, trade.profile)),
+                trade.coins + " coins", UUID.randomUUID().toString(), deliver, 0, trade.id));
     }
 
     private TradeResult refusal(TradeSide side, String itemId, TradeOutcome outcome, String otherwise) {
@@ -554,20 +726,6 @@ public final class BazaarService {
                     messages.get("trade.reasons.price-moved", "The price just changed. Check it and try again."));
         }
         return TradeResult.fail(TradeResult.Status.ERROR, side, itemId, otherwise);
-    }
-
-    // completes on the main thread once the price is back, whether or not the undo itself worked
-    private CompletableFuture<Void> undo(Curve curve, TradeSide side, long qty, long logId) {
-        return db.submit("undo " + side + " " + curve.id(), () -> database.undo(curve, side, qty, logId))
-                .handleAsync((row, failure) -> {
-                    if (failure != null) {
-                        logger.log(Level.SEVERE, "Could not take back a " + side + " of " + qty + " " + curve.id()
-                                + "; its price stays moved by that trade.", failure);
-                    } else {
-                        prices.accept(row);
-                    }
-                    return null;
-                }, db.mainThread());
     }
 
     /**
@@ -737,7 +895,7 @@ public final class BazaarService {
                 // items they keep
                 Player current = live(player);
                 // or were moved to another profile, whose inventory nobody asked to sell
-                if (current == null || !Objects.equals(profile, profiles.active(owner))) {
+                if (current == null || !profiles.isOn(owner, profile) || records.busy(owner)) {
                     return CompletableFuture.completedFuture(sofar);
                 }
                 if (item == null || !inSellAll(item)) {
@@ -767,8 +925,8 @@ public final class BazaarService {
                                                         Sacks.Stored inSacks, SellAllResult sofar, SellAllResult after) {
         Player current = live(player);
         boolean refused = after.blocked() > sofar.blocked() || after.retry() > sofar.retry();
-        if (amount <= 0 || refused || current == null || closed
-                || !Objects.equals(profile, profiles.active(player.getUniqueId()))) {
+        if (amount <= 0 || refused || current == null || closed || !profiles.isOn(player.getUniqueId(), profile)
+                || records.busy(player.getUniqueId())) {
             return CompletableFuture.completedFuture(after);
         }
         boolean sold = after.distinctItems() > sofar.distinctItems();
@@ -778,10 +936,10 @@ public final class BazaarService {
 
     /**
      * Sells up to {@code amount} of {@code itemId} from storage other than the player's inventory (another
-     * plugin's, such as RoyalSacks). Every check of a normal sale runs first; then {@code take} is called once
-     * with how many to remove, at most {@code amount}. It must remove exactly that many and complete true once
-     * the removal is stored, or remove nothing and complete false. A removal not answered within 30 seconds
-     * refuses the sale, and is given back should it still happen. If the trade or the payment then fails,
+     * plugin's, such as RoyalSacks). Every check of a normal sale runs first; then {@code take} is called once with
+     * how many to remove, at most {@code amount}. It must remove exactly that many and complete true once the removal
+     * is stored, or remove nothing and complete false. A removal not answered within 30 seconds refuses the sale, and
+     * is given back should it still happen. If the price has changed too much by then, or the payment fails,
      * {@code giveBack} is called once on the main thread with the same number, possibly after the player left.
      * Completes on the main thread.
      */
@@ -803,15 +961,17 @@ public final class BazaarService {
         if (refused != null) {
             return CompletableFuture.completedFuture(new SellAllResult(0, 0, 0, 0, 0, refused));
         }
+        UUID owner = player.getUniqueId();
+        UUID profile = profiles.active(owner);
         Map<String, Long> order = new LinkedHashMap<>(amounts);
         CompletableFuture<SellAllResult> run = CompletableFuture.completedFuture(new SellAllResult(0, 0, 0, 0));
         for (Map.Entry<String, Long> entry : order.entrySet()) {
             String id = entry.getKey();
             long amount = entry.getValue() == null ? 0 : entry.getValue();
             run = run.thenCompose(sofar -> {
-                // the storage belongs to the player: stop when they left, as the inventory sell-all does.
-                // Also stop at shutdown rather than start another removal
-                if (closed || live(player) == null) {
+                // the storage belongs to the player: stop when they left or changed profile, as the inventory
+                // sell-all does. Also stop at shutdown rather than start another removal
+                if (closed || live(player, profile) == null || records.busy(owner)) {
                     return CompletableFuture.completedFuture(sofar);
                 }
                 MarketItem item = market.get(id);
@@ -825,7 +985,6 @@ public final class BazaarService {
                         .thenApply(sofar::plus);
             });
         }
-        UUID owner = player.getUniqueId();
         return run.handle((result, failure) -> {
             busy.exit(owner);
             if (failure == null) {
@@ -871,7 +1030,34 @@ public final class BazaarService {
                     messages.get("trade.reasons.blocked", "Trade blocked."));
         }
         UUID seller = player.getUniqueId();
-        StorageTake storage = new StorageTake(player.getName() + " (" + seller + ")", itemId, fill, giveBack);
+        UUID profile = profiles.active(seller);
+        TradeStore.Begin begin = records.begin(player, true);
+        return db.submit("sell " + itemId + " from storage",
+                        () -> database.trade(curve, TradeSide.SELL, fill, quoted, seller, profile, proceeds, begin))
+                .handleAsync((outcome, failure) -> outcome, db.mainThread())
+                .thenCompose(outcome -> {
+                    String notDone = messages.get("trade.reasons.failed-returned",
+                            "The trade didn't go through. Your items have been returned.");
+                    if (outcome != null) {
+                        prices.accept(outcome.row());
+                    }
+                    if (outcome == null || !outcome.ok()) {
+                        return CompletableFuture.completedFuture(refusal(TradeSide.SELL, itemId, outcome, notDone));
+                    }
+                    TradeRecords.Open trade = records.opened(outcome.logId(), player, profile, TradeSide.SELL, itemId, fill,
+                            proceeds, begin);
+                    if (closed || live(player, profile) == null) {
+                        return takeBack(trade, curve, TradeResult.fail(TradeResult.Status.ERROR, TradeSide.SELL, itemId, notDone));
+                    }
+                    return takeFromStorage(player, trade, curve, quoted, take, giveBack);
+                });
+    }
+
+    // the trade is on record; it is made once the items have come out
+    private CompletableFuture<TradeResult> takeFromStorage(Player player, TradeRecords.Open trade, Curve curve, double quoted,
+                                                           LongFunction<CompletableFuture<Boolean>> take,
+                                                           LongConsumer giveBack) {
+        StorageTake storage = new StorageTake(player.getName() + " (" + trade.player + ")", trade.itemId, trade.qty, giveBack);
         storageTakes.add(storage);
         storage.start(take);
         return storage.answer.handleAsync((taken, failure) -> {
@@ -883,44 +1069,43 @@ public final class BazaarService {
                     }
                     return failure == null && taken;
                 }, db.mainThread())
-                .thenCompose(taken -> {
-                    if (!taken) {
-                        return failed(TradeResult.Status.INSUFFICIENT_ITEMS, TradeSide.SELL, itemId,
-                                messages.get("trade.reasons.storage-changed",
-                                        "Those items are no longer there. Please try again."));
-                    }
-                    return db.submit("sell " + itemId + " from storage",
-                                    () -> database.trade(curve, TradeSide.SELL, fill, quoted, seller, proceeds))
-                            .handleAsync((outcome, failure) -> outcome, db.mainThread())
-                            .thenCompose(outcome -> finishSellFrom(player, curve, fill, proceeds, outcome, giveBack));
-                });
+                .thenCompose(taken -> taken
+                        ? records.took(trade, curve, quoted)
+                                .thenCompose(outcome -> finishSellFrom(player, trade, curve, outcome, giveBack))
+                        : takeBack(trade, curve, TradeResult.fail(TradeResult.Status.INSUFFICIENT_ITEMS, TradeSide.SELL,
+                                trade.itemId, messages.get("trade.reasons.storage-changed",
+                                        "Those items are no longer there. Please try again."))));
     }
 
-    // main thread; outcome is null when the transaction failed
-    private CompletableFuture<TradeResult> finishSellFrom(Player player, Curve curve, long qty, double proceeds,
+    // main thread
+    private CompletableFuture<TradeResult> finishSellFrom(Player player, TradeRecords.Open trade, Curve curve,
                                                           TradeOutcome outcome, LongConsumer giveBack) {
-        String itemId = curve.id();
+        if (outcome != null) {
+            prices.accept(outcome.row());
+        }
         if (outcome == null || !outcome.ok()) {
-            returnToStorage(player, itemId, qty, giveBack);
-            if (outcome != null) {
-                prices.accept(outcome.row());
-            }
-            return CompletableFuture.completedFuture(refusal(TradeSide.SELL, itemId, outcome,
-                    messages.get("trade.reasons.failed-returned", "The trade didn't go through. Your items have been returned.")));
+            return takeBackToStorage(player, trade, curve, giveBack, refusal(TradeSide.SELL, trade.itemId, outcome,
+                    messages.get("trade.reasons.failed-returned",
+                            "The trade didn't go through. Your items have been returned.")));
         }
-        prices.accept(outcome.row());
-        if (!vault.deposit(player, proceeds)) {
-            return undo(curve, TradeSide.SELL, qty, outcome.logId()).thenApply(ignored -> {
-                returnToStorage(player, itemId, qty, giveBack);
-                return TradeResult.fail(TradeResult.Status.ERROR, TradeSide.SELL, itemId,
-                        messages.get("trade.reasons.payment-failed-returned",
-                                "Payment failed. Your items have been returned."));
-            });
+        if (!pay(trade, player)) {
+            return takeBackToStorage(player, trade, curve, giveBack, TradeResult.fail(TradeResult.Status.ERROR,
+                    TradeSide.SELL, trade.itemId, messages.get("trade.reasons.payment-failed-returned",
+                            "Payment failed. Your items have been returned.")));
         }
-        // the items were never in the inventory, so there is no player file to save
         Player seller = live(player);
-        recordLocally(seller != null ? seller : player, itemId, TradeSide.SELL, qty, proceeds);
-        return CompletableFuture.completedFuture(TradeResult.ok(TradeSide.SELL, itemId, qty, proceeds));
+        recordLocally(seller != null ? seller : player, trade.profile, trade.itemId, TradeSide.SELL, trade.qty, trade.coins);
+        return CompletableFuture.completedFuture(TradeResult.ok(TradeSide.SELL, trade.itemId, trade.qty, trade.coins));
+    }
+
+    // The items go back once the trade is off the record. A server that stops before that pays for them at the next
+    // join, or asks staff, so they must not be in the storage as well.
+    private CompletableFuture<TradeResult> takeBackToStorage(Player player, TradeRecords.Open trade, Curve curve,
+                                                             LongConsumer giveBack, TradeResult result) {
+        return records.takeBack(trade, curve, () -> returnToStorage(player, trade.itemId, trade.qty, giveBack))
+                .thenApply(stored -> stored ? result : TradeResult.fail(TradeResult.Status.ERROR, TradeSide.SELL, trade.itemId,
+                        messages.get("trade.reasons.returned-later",
+                                "The trade didn't go through. Your items are returned as soon as possible.")));
     }
 
     private void returnToStorage(Player player, String itemId, long qty, LongConsumer giveBack) {
@@ -962,6 +1147,7 @@ public final class BazaarService {
     public void stopped() {
         synchronized (storageTakes) {
             stopped = true;
+            records.stopped();
         }
     }
 
@@ -1068,61 +1254,72 @@ public final class BazaarService {
                     messages.get("trade.reasons.blocked", "Trade blocked."));
         }
 
-        // plan on cloned stacks and hand back what was taken on refusal; never rebuild stacks from the id,
-        // a custom stack may carry unique metadata
-        List<ItemStack> taken = new ArrayList<>();
-        ItemStack[] reserved = reserveItems(player.getInventory().getStorageContents(), itemId, (int) fill, firstSlot, taken);
-        if (reserved == null) {
-            return failed(TradeResult.Status.INSUFFICIENT_ITEMS, TradeSide.SELL, itemId,
-                    messages.get("trade.reasons.inventory-changed", "Your inventory changed. Please try again."));
-        }
-        player.getInventory().setStorageContents(reserved);
-
         UUID seller = player.getUniqueId();
         UUID profile = profiles.active(seller);
-        return db.submit("sell " + itemId, () -> database.trade(curve, TradeSide.SELL, fill, quoted, seller, proceeds))
+        TradeStore.Begin begin = records.begin(player, false);
+        return db.submit("sell " + itemId,
+                        () -> database.trade(curve, TradeSide.SELL, fill, quoted, seller, profile, proceeds, begin))
                 .handleAsync((outcome, failure) -> outcome, db.mainThread())
-                .thenCompose(outcome -> finishSell(player, profile, curve, fill, proceeds, taken, outcome));
+                .thenCompose(outcome -> finishSell(player, profile, curve, fill, proceeds, firstSlot, begin, outcome));
     }
 
     // main thread; outcome is null when the transaction failed
     private CompletableFuture<TradeResult> finishSell(Player player, UUID profile, Curve curve, long qty, double proceeds,
-                                                      List<ItemStack> taken, TradeOutcome outcome) {
+                                                      int firstSlot, TradeStore.Begin begin, TradeOutcome outcome) {
         String itemId = curve.id();
+        String notDone = messages.get("trade.reasons.failed-returned",
+                "The trade didn't go through. Your items have been returned.");
         if (outcome == null || !outcome.ok()) {
-            giveBack(player, profile, taken, itemId);
             if (outcome != null) {
                 prices.accept(outcome.row());
             }
-            return CompletableFuture.completedFuture(refusal(TradeSide.SELL, itemId, outcome,
-                    messages.get("trade.reasons.failed-returned", "The trade didn't go through. Your items have been returned.")));
+            return CompletableFuture.completedFuture(refusal(TradeSide.SELL, itemId, outcome, notDone));
         }
         prices.accept(outcome.row());
-        if (!vault.deposit(player, proceeds)) {
-            return undo(curve, TradeSide.SELL, qty, outcome.logId()).thenApply(ignored -> {
-                giveBack(player, profile, taken, itemId);
-                return TradeResult.fail(TradeResult.Status.ERROR, TradeSide.SELL, itemId,
-                        messages.get("trade.reasons.payment-failed-returned",
-                                "Payment failed. Your items have been returned."));
-            });
+        TradeRecords.Open trade = records.opened(outcome.logId(), player, profile, TradeSide.SELL, itemId, qty, proceeds, begin);
+        return orTakenBack(trade, curve, () -> carryOutSale(player, trade, curve, firstSlot, notDone));
+    }
+
+    private CompletableFuture<TradeResult> carryOutSale(Player player, TradeRecords.Open trade, Curve curve, int firstSlot,
+                                                        String notDone) {
+        String itemId = trade.itemId;
+        UUID profile = trade.profile;
+        long qty = trade.qty;
+        double proceeds = trade.coins;
+        Player seller = receiving(player, profile);
+        if (seller == null) {
+            return takeBack(trade, curve, TradeResult.fail(TradeResult.Status.ERROR, TradeSide.SELL, itemId, notDone));
         }
-        Player seller = live(player);
-        if (seller != null) {
-            // so a crash before the next autosave can't bring the sold items back; on RoyalSkyblock the saves of
-            // a sell-all fold into one a second
-            saver.saveNowAsync(seller.getUniqueId());
+        // plan on cloned stacks and hand back what was taken on refusal; never rebuild stacks from the id,
+        // a custom stack may carry unique metadata
+        List<ItemStack> taken = new ArrayList<>();
+        ItemStack[] left = reserveItems(seller.getInventory().getStorageContents(), itemId, (int) qty, firstSlot, taken);
+        if (left == null) {
+            return takeBack(trade, curve, TradeResult.fail(TradeResult.Status.INSUFFICIENT_ITEMS, TradeSide.SELL, itemId,
+                    messages.get("trade.reasons.inventory-changed", "Your inventory changed. Please try again.")));
         }
-        recordLocally(seller != null ? seller : player, itemId, TradeSide.SELL, qty, proceeds);
+        if (!records.moving(trade, seller)) {
+            return takeBack(trade, curve, TradeResult.fail(TradeResult.Status.ERROR, TradeSide.SELL, itemId, notDone));
+        }
+        seller.getInventory().setStorageContents(left);
+        boolean paid;
+        try {
+            paid = vault.deposit(seller, proceeds);
+        } catch (RuntimeException | LinkageError unclear) {
+            records.unclear(trade, true);
+            throw unclear;
+        }
+        if (!paid) {
+            giveBack(seller, taken);
+            return takeBack(trade, curve, TradeResult.fail(TradeResult.Status.ERROR, TradeSide.SELL, itemId,
+                    messages.get("trade.reasons.payment-failed-returned", "Payment failed. Your items have been returned.")));
+        }
+        records.moved(trade);
+        recordLocally(seller, profile, itemId, TradeSide.SELL, qty, proceeds);
         return CompletableFuture.completedFuture(TradeResult.ok(TradeSide.SELL, itemId, qty, proceeds));
     }
 
-    private void giveBack(Player seller, UUID profile, List<ItemStack> taken, String itemId) {
-        Player player = live(seller);
-        // someone who left and rejoined, or switched profile, may hold another inventory than the one taken from
-        if (player == null || !Objects.equals(profile, profiles.active(player.getUniqueId()))) {
-            keepForLater(seller, profile, taken, itemId);
-            return;
-        }
+    private static void giveBack(Player player, List<ItemStack> taken) {
         for (ItemStack stack : taken) {
             for (ItemStack drop : player.getInventory().addItem(stack).values()) {
                 player.getWorld().dropItemNaturally(player.getLocation(), drop);
@@ -1130,108 +1327,168 @@ public final class BazaarService {
         }
     }
 
-    // The seller left, and their inventory was saved without these: keep them in the database until they are back.
-    private void keepForLater(Player seller, UUID profile, List<ItemStack> taken, String itemId) {
-        int count = taken.stream().mapToInt(ItemStack::getAmount).sum();
-        List<BazaarDatabase.PendingReturn> stacks = new ArrayList<>();
-        for (ItemStack stack : taken) {
-            stacks.add(new BazaarDatabase.PendingReturn(itemId, stack.serializeAsBytes(), profile));
-        }
-        keepRows(seller, stacks, count + " " + itemId);
+    // Coins and stacks of one trade or one delivery, so all of one profile.
+    private void keepRows(Player seller, List<BazaarDatabase.PendingReturn> stacks, String what) {
+        keep(new Unkept(seller, stacks, what, UUID.randomUUID().toString(), true, 0, null));
     }
 
-    private void keepRows(Player seller, List<BazaarDatabase.PendingReturn> stacks, String what) {
+    /**
+     * Coins and stacks that belong in the database until their owner can take them.
+     *
+     * @param ref the same for every attempt, so one that was stored after all isn't stored twice
+     * @param deliver whether to look at once if the owner is there to take them
+     * @param trade the trade on record they come from, or null; its record ends with this
+     */
+    private record Unkept(Player seller, List<BazaarDatabase.PendingReturn> rows, String what, String ref,
+                          boolean deliver, long retryAt, Long trade) {
+    }
+
+    // main thread
+    private void keep(Unkept job) {
+        Player seller = job.seller();
         UUID owner = seller.getUniqueId();
+        // after they left a coop, whatever still comes in for it belongs where the rest of their things went
+        Profiles.Owner now = profiles.whereNow(owner, job.rows().getFirst().profile());
+        List<BazaarDatabase.PendingReturn> kept = job.rows().stream().map(row ->
+                new BazaarDatabase.PendingReturn(row.itemId(), row.stack(), now.profile(), row.coins())).toList();
         try {
-            db.submit("keep returns for " + owner, () -> {
-                database.addReturns(owner, stacks);
+            db.submit("keep returns for " + now.player(), () -> {
+                database.addReturns(now.player(), kept, job.ref(), job.trade());
                 return null;
-            }).whenComplete((ignored, failure) -> {
+            }).whenCompleteAsync((ignored, failure) -> {
                 if (failure != null) {
-                    logger.log(Level.SEVERE, "Could not return " + what + " to " + seller.getName()
-                            + " (" + owner + "), who left while a bazaar sale was refused. Give them back by hand.", failure);
-                } else {
-                    // the readable record of what was kept, should the stored stacks later be lost or unreadable
-                    logger.info("Keeping " + what + " for " + seller.getName() + " (" + owner
-                            + ") until they are back, from a bazaar sale that was refused after they left"
-                            + (stacks.getFirst().profile() == null ? "." : " profile " + stacks.getFirst().profile() + "."));
+                    notKept(job, failure);
+                    return;
                 }
-            }).thenRunAsync(() -> {
+                // the readable record of what was kept, should the stored stacks later be lost or unreadable
+                logger.info("Keeping " + job.what() + " from a bazaar trade of " + seller.getName() + " (" + owner + ") for "
+                        + now.player() + (now.profile() == null ? "" : " on profile " + now.profile())
+                        + ": they could not take it when it was done.");
                 // they may have come back while this was being written
-                Player back = closed ? null : live(seller);
+                Player back = closed || !job.deliver() ? null : seller.getServer().getPlayer(now.player());
                 if (back != null) {
                     deliverReturns(back);
                 }
             }, db.mainThread());
-            // kept for a profile whose things were moved on while the sale was still going through
-            stacks.stream().map(BazaarDatabase.PendingReturn::profile).filter(Objects::nonNull).distinct()
-                    .map(profile -> movedOn.get(new Place(owner, profile))).filter(Objects::nonNull)
-                    .forEach(this::submitMove);
         } catch (RuntimeException closing) {
-            logger.log(Level.SEVERE, "Could not return " + what + " to " + seller.getName()
-                    + " (" + owner + "), who left while a bazaar sale was refused. Give them back by hand.", closing);
+            notKept(job, closing);
         }
     }
 
-    /** Moves what is kept for a player's profile to another player or profile, and hands it over if that one is active. */
-    public void moveReturns(UUID from, UUID fromProfile, Player to, UUID toProfile) {
-        long now = System.currentTimeMillis();
-        movedOn.values().removeIf(old -> now - old.at() > MOVE_REMEMBERED_MS);
-        Move move = new Move(from, fromProfile, to, toProfile, now);
-        movedOn.put(new Place(from, fromProfile), move);
-        submitMove(move);
+    private void notKept(Unkept job, Throwable failure) {
+        String whose = job.what() + " from a bazaar trade of " + job.seller().getName() + " (" + job.seller().getUniqueId() + ")";
+        if (!closed) {
+            logger.log(Level.WARNING, "Could not store " + whose + " yet; trying again.", failure);
+            unkept.add(new Unkept(job.seller(), job.rows(), job.what(), job.ref(), job.deliver(),
+                    System.currentTimeMillis() + keepRetryMillis, job.trade()));
+            return;
+        }
+        if (job.trade() != null) {
+            logger.log(Level.WARNING, "Could not store " + whose + " before the bazaar closed. The trade is still on record"
+                    + " and is settled when they join again.", failure);
+            return;
+        }
+        StringBuilder data = new StringBuilder();
+        for (BazaarDatabase.PendingReturn row : job.rows()) {
+            data.append("\n  ").append(row.itemId()).append(": ").append(row.coins() != 0 ? row.coins() + " coins"
+                    : Base64.getEncoder().encodeToString(row.stack()));
+        }
+        logger.log(Level.SEVERE, "Could not store " + whose + " before the bazaar closed. Give it back by hand"
+                + (job.rows().getFirst().profile() == null ? "" : ", on profile " + job.rows().getFirst().profile())
+                + ":" + data, failure);
     }
 
-    private void submitMove(Move move) {
-        UUID from = move.from();
-        UUID fromProfile = move.fromProfile();
-        Player to = move.to();
-        UUID toProfile = move.toProfile();
-        db.submit("move returns of " + from, () -> database.moveReturns(from, fromProfile, to.getUniqueId(), toProfile))
-                .handleAsync((moved, failure) -> {
-                    if (failure != null) {
-                        logger.log(Level.WARNING, "Could not move bazaar items kept for " + from + " on profile "
-                                + fromProfile + " to " + to.getName() + " on profile " + toProfile, failure);
-                    } else if (moved > 0) {
-                        Player current = live(to);
-                        if (current != null) {
-                            deliverReturns(current);
-                        }
-                    }
-                    return null;
-                }, db.mainThread());
+    void keepRetryMillis(long millis) {
+        keepRetryMillis = millis;
+    }
+
+    /** Stores what the database refused earlier. Every second, on the main thread. */
+    public void tick() {
+        long now = System.currentTimeMillis();
+        retryKeeping(job -> job.retryAt() <= now);
+        records.tick();
+        for (Owing debt : owing.values().stream().filter(debt -> debt.at() <= now).toList()) {
+            owing.remove(debt.player().getUniqueId());
+            Player current = live(debt.player());       // joining looks again
+            if (current != null && hasCoins(current)) {
+                deliverReturns(current);
+            } else if (current != null) {
+                owe(current);
+            }
+        }
+        List<Player> due = List.copyOf(toDeliver.values());
+        toDeliver.clear();
+        due.forEach(player -> {
+            Player current = live(player);
+            if (current != null) {
+                deliverReturns(current);
+            }
+        });
+    }
+
+    private void retryKeeping(Predicate<Unkept> due) {
+        List<Unkept> jobs = unkept.stream().filter(due).toList();
+        unkept.removeAll(jobs);
+        jobs.forEach(this::keep);
     }
 
     /**
-     * Hands over stacks kept for a player whose refused sale finished after they left: those from the profile
-     * they are on now, and those with none recorded. Does nothing while their profile is still loading. Completes
-     * on the main thread; if they have left again or switched by then, the stacks are kept for later.
+     * Hands over the items and coins kept for a player whose trade finished after they left: those from the
+     * profile they are on now. Does nothing while they are dead or their profile is still loading, and waits for a trade
+     * of theirs that is going through. Completes on the main thread; if they have left again or switched by then,
+     * everything is kept for later.
      */
     public void deliverReturns(Player player) {
         UUID owner = player.getUniqueId();
-        UUID profile = profiles.active(owner);
-        if (profile == null && profiles.used()) {
+        // a dead player gets them after respawning; while a store is being tried again, some may already be there
+        if (player.isDead() || profiles.notReady(owner)
+                || unkept.stream().anyMatch(job -> job.seller().getUniqueId().equals(owner))) {
             return;
         }
+        // one at a time, as each needs to know the purse before it
+        if (closed || records.busy(owner) || !busy.tryEnter(owner)) {
+            toDeliver.put(owner, player);
+            return;
+        }
+        UUID profile = profiles.active(owner);
         String name = player.getName();
+        TradeStore.Begin begin;
+        try {
+            begin = records.beginKept(player);
+        } catch (RuntimeException | LinkageError economy) {
+            busy.exit(owner);
+            logger.log(Level.WARNING, "The economy doesn't answer; what the bazaar kept for " + name
+                    + " waits for the next join.", economy);
+            return;
+        }
         // logged before the rows go, so a crash before delivery leaves what to give back by hand; removing them
         // only after delivery would instead risk handing the stacks over twice
-        db.submit("returns for " + owner, () -> database.takeReturns(owner, profile, stack ->
-                        logger.info("Taking a kept bazaar stack of " + stack.itemId() + " for " + name + " (" + owner
-                                + ") to hand back: " + Base64.getEncoder().encodeToString(stack.stack()))))
-                .handleAsync((stacks, failure) -> {
+        db.submit("returns for " + owner, () -> database.takeReturns(owner, profile, begin, stack ->
+                        logger.info("Taking " + (stack.coins() != 0 ? stack.coins() + " coins kept from a bazaar trade of "
+                                + stack.itemId() : "a kept bazaar stack of " + stack.itemId()) + " for " + name + " (" + owner
+                                + (profile == null ? "" : ", profile " + profile) + ") to hand back"
+                                + (stack.coins() != 0 ? "." : ": " + Base64.getEncoder().encodeToString(stack.stack())))))
+                .<Void>handleAsync((taken, failure) -> {
                     if (failure != null) {
                         logger.log(Level.WARNING, "Could not check for bazaar items to return to " + player.getName()
                                 + "; they are kept for the next join.", failure);
                         return null;
                     }
+                    List<BazaarDatabase.PendingReturn> stacks = taken.rows();
                     if (stacks.isEmpty()) {
                         return null;
                     }
-                    Player current = live(player);
+                    Player current = receiving(player, profile);
+                    if (taken.owes()) {
+                        owe(player);
+                    }
+                    payKept(player, current, profile, taken, begin);
                     List<ItemStack> items = new ArrayList<>();
                     List<BazaarDatabase.PendingReturn> readable = new ArrayList<>();
                     for (BazaarDatabase.PendingReturn stack : stacks) {
+                        if (stack.coins() != 0) {
+                            continue;
+                        }
                         try {
                             items.add(ItemStack.deserializeBytes(stack.stack()));
                             readable.add(stack);
@@ -1241,10 +1498,10 @@ public final class BazaarService {
                                     + " just before.", unreadable);
                         }
                     }
-                    if (items.isEmpty()) {
+                    if (readable.isEmpty()) {
                         return null;
                     }
-                    if (current == null || !Objects.equals(profile, profiles.active(owner))) {
+                    if (current == null) {
                         // each row keeps its own item id; the unreadable ones are not kept again, the log above has them
                         int kept = items.stream().mapToInt(ItemStack::getAmount).sum();
                         keepRows(player, readable, kept + " item(s)");
@@ -1264,10 +1521,70 @@ public final class BazaarService {
                             "&aYou got back &f{amount} &aitem(s) from a bazaar sale that didn't go through.",
                             Map.of("amount", String.valueOf(count)));
                     return null;
-                }, db.mainThread());
+                }, db.mainThread())
+                .whenComplete((done, failure) -> busy.exit(owner));
     }
 
-    private void recordLocally(Player player, String itemId, TradeSide side, long qty, double total) {
+    private void owe(Player player) {
+        owing.put(player.getUniqueId(), new Owing(player, System.currentTimeMillis() + OWED_RETRY_MS));
+    }
+
+    private boolean hasCoins(Player player) {
+        try {
+            return vault.balance(player) > 0;
+        } catch (RuntimeException | LinkageError economy) {
+            return false;
+        }
+    }
+
+    // what trades left to pay and to take is evened out; player is null when they are not there to take it any more
+    private void payKept(Player owner, Player player, UUID profile, BazaarDatabase.Taken taken, TradeStore.Begin begin) {
+        double coins = taken.coins();
+        if (coins == 0) {
+            return;
+        }
+        TradeRecords.Open record = records.opened(taken.record(), owner, profile, coins < 0 ? TradeSide.BUY : TradeSide.SELL,
+                TradeStore.KEPT, 0, Math.abs(coins), begin);
+        List<BazaarDatabase.PendingReturn> rows =
+                List.of(BazaarDatabase.PendingReturn.ofCoins(TradeStore.KEPT, coins, profile));
+        if (player == null) {
+            records.kept(record);
+            keep(new Unkept(owner, rows, coins + " coins", UUID.randomUUID().toString(), true, 0, record.id));
+            return;
+        }
+        boolean paid;
+        try {
+            records.moving(record, player);
+            paid = coins > 0 ? vault.deposit(player, coins) : vault.withdraw(player, -coins);
+        } catch (RuntimeException | LinkageError unclear) {
+            records.unclear(record, true);
+            logger.log(Level.WARNING, "The economy failed while paying " + player.getName() + " (" + player.getUniqueId() + ") "
+                    + coins + " coins kept from a bazaar trade.", unclear);
+            return;
+        }
+        if (!paid) {
+            if (coins < 0) {
+                owe(player);
+            }
+            records.kept(record);
+            logger.warning("The economy refused " + coins + " coins kept for " + player.getName() + " (" + player.getUniqueId()
+                    + ") from a bazaar trade. They stay kept until the player joins again or changes profile.");
+            keep(new Unkept(player, rows, coins + " coins", UUID.randomUUID().toString(), false, 0, record.id));
+            return;
+        }
+        records.moved(record);
+        if (coins < 0) {
+            logger.info("Took " + -coins + " coins from " + player.getName() + " for bazaar trades that finished without them.");
+            messages.send(player, "trade.charged-later", "&eYou paid &f${amount} &efor a bazaar trade that finished without you.",
+                    Map.of("amount", vault.formatTotal(-coins)));
+            return;
+        }
+        logger.info("Paid " + player.getName() + " " + coins + " coins kept from a bazaar trade they had left.");
+        messages.send(player, "trade.paid-while-away", "&aYou got &e${amount} &afrom a bazaar trade that finished without you.",
+                Map.of("amount", vault.formatTotal(coins)));
+    }
+
+    private void recordLocally(Player player, UUID profile, String itemId, TradeSide side, long qty, double total) {
         MarketItem item = market.get(itemId);
         if (item != null) {
             if (side == TradeSide.BUY) {
@@ -1276,8 +1593,8 @@ public final class BazaarService {
                 item.volume().recordSell(qty);
             }
         }
-        guard.observe(player, side, itemId, qty, total);
-        tell(player, side, itemId, qty, total);
+        guard.observe(player, profile, side, itemId, qty, total);
+        tell(player, profile, side, itemId, qty, total);
     }
 
     /** Admin set or reset; {@code mid} must already be clamped. Completes on the main thread with the new row, null when it was not saved. */
@@ -1351,7 +1668,7 @@ public final class BazaarService {
         int max = prototype.getMaxStackSize();
         int space = 0;
         for (ItemStack stack : player.getInventory().getStorageContents()) {
-            if (stack == null || stack.getType().isAir()) {
+            if (stack == null || stack.isEmpty()) {
                 space += max;
             } else if (prototype.isSimilar(stack)) {
                 space += Math.max(0, max - stack.getAmount());

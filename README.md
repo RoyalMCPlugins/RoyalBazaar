@@ -25,6 +25,7 @@ Part of a suite with [RoyalBank](https://github.com/RoyalMCPlugins/RoyalBank),
 - [EcoShop anchoring](#ecoshop-anchoring)
 - [Menus](#menus)
 - [Storage](#storage)
+- [With RoyalSkyblock](#with-royalskyblock)
 - [Integrations](#integrations)
 - [Building](#building)
 - [Gotchas](#gotchas)
@@ -132,8 +133,11 @@ tab completion and apply on restart.
 | `/bz admin history <player> [page]` | **Admin.** A player's trades, also when they are offline |
 | `/bz admin flow [item]` | **Admin.** Coins the bazaar paid out and took in over the last 24 hours, in all and for the items that created the most, or for one item |
 | `/bz admin orders <player>` | **Admin.** A player's orders, on every profile |
-| `/bz admin order-settle <hand-over> <done\|undo>` | **Admin.** Decide a hand-over a crash left unclear (see [After a crash](#after-a-crash)) |
-| `/bz admin order-give <order> <player>` | **Admin.** Give an order to the profile a player is on now |
+| `/bz admin order-settle <hand-over> <done\|undo>` | **Admin.** Decide a trade or hand-over a crash left unclear (see [After a crash](#after-a-crash)) |
+| `/bz admin order-give <order> <player>` | **Admin.** Give an order to the profile a player is on now, unless that is Ironman |
+| `/bz admin old-data [player]` | **Admin.** Who still has orders or items from before RoyalSkyblock was added; with a name, move theirs to a profile |
+| `/bz admin skyblock-removed [confirm]` | **Admin.** Say that RoyalSkyblock was removed for good (see [With RoyalSkyblock](#with-royalskyblock)) |
+| `/bz admin hand-back <player> [profile]` | **Admin.** After that: give a player what they had on a profile; without a profile, list them |
 | `/bz admin` | **Admin.** Opens the admin menu another plugin registered (`BazaarMenu`), else shows the usage |
 
 | Node | Default |
@@ -358,8 +362,8 @@ orders:
   player collects.
 
 **With RoyalSkyblock**, orders belong to the profile they were placed on, with their coins and items. When a coop
-member leaves, theirs go where the rest of their things go; a deleted profile's orders are deleted with it. This
-needs a RoyalSkyblock version after 2026.52.1. With an older one orders stay off and the console says so.
+member leaves, theirs go where the rest of their things go; a deleted profile's orders are deleted with it. See
+[With RoyalSkyblock](#with-royalskyblock).
 
 **On a server that already has RoyalBazaar** nothing changes by itself: orders are off until you set
 `orders.enabled: true`. To use them, also add the buttons to your menu files. In `gui/bazaar_product.yml`,
@@ -421,12 +425,21 @@ your `messages.yml`; copy the `orders:` section from the jar to change them.
 
 ### After a crash
 
-Every hand-over between a player and an order is written down first, and settled when the player is back on that server
-after a crash. Items are always settled by themselves. Coins are settled by looking at the player's purse. If that
-doesn't tell for certain, the order is held for staff, and the console says what was going on and which command to
-use. `/bz admin orders <player>` lists such hand-overs too. Look whether the coins moved, then run
-`/bz admin order-settle <hand-over> done`, or `undo` if they did not. For a hand-over of another server that is gone
-for good, add `confirm`.
+Every trade, and every hand-over between a player and an order, is written down first, and settled when the player is
+back on that server after a crash. The player can't trade until that is done, usually for less than a second.
+
+Items are settled by themselves: a trade counts if the inventory has it, and is taken back out of the market if not. The
+one exception is a sale from sacks that stopped while the sacks were taking the items out: staff are asked whether they
+did.
+
+Coins are settled by looking at the player's purse. If that doesn't tell for certain, because something else paid or
+charged the player just before the crash, it is left to staff, and the console says what was going on and which command
+to use. `/bz admin orders <player>` lists what is waiting too, and for a trade what each answer pays or takes. Look
+whether the coins moved, then run `/bz admin order-settle <hand-over> done`, or `undo` if they did not. For a hand-over
+of another server that is gone for good, add `confirm`.
+
+What is still to be paid or taken arrives when the player is next on that profile. If they no longer have the coins, it
+waits until they do.
 
 ## EcoShop anchoring
 
@@ -612,7 +625,9 @@ storage:
 Tables: `rb_state` (current prices and freezes), `rb_history` (snapshots for graphs / 24h change),
 `rb_stats` (7-day range and 24h baseline worked out from the snapshots), `rb_transactions` (audit log),
 `rb_lease` (which server runs the market clock), `rb_orders`, `rb_order_items` and `rb_order_moves` (buy and
-sell orders, the items in them, and what is being handed over right now).
+sell orders, the items in them, and what is being handed over right now), `rb_trade_moves` (trades that are not saved
+yet), `rb_trade_checks` (questions about trades for staff), `rb_returns` (items and coins waiting for a player who left
+during a trade), `rb_profile_*` (which data has moved to a profile).
 
 ### Several servers, one market
 
@@ -623,8 +638,7 @@ one freeze, one history. A hub and island servers all trade against the same mar
   writes the new price in one transaction, so two servers trading the same item at the same moment
   never overwrite each other.
 - **You pay the price you were shown.** If another server moved the price by more than half the
-  spread since your menu last updated, the trade is refused, your money or items come back, and you
-  see the new price. Smaller moves still trade at the quoted price.
+  spread since your menu last updated, the trade is refused and you see the new price. Smaller moves still trade at the quoted price.
 - **Other servers' trades show up within `refresh-seconds`.** Each server checks which rows changed
   and reads only those.
 - **One server runs the market clock.** Price reversion, history snapshots and the 7-day and 24h
@@ -638,9 +652,9 @@ one freeze, one history. A hub and island servers all trade against the same mar
   happens. If each server has its own balances, a player can buy cheap here and spend the money
   there; use a network-wide economy such as RoyalBank on the same database server.
 
-A trade now takes a round trip to the database before it completes: money (or items) leave first,
-the database decides, then items (or money) are delivered. If the database refuses or fails, the
-first step is reversed. One trade per player runs at a time, so a double click can't spend the same
+A trade takes a round trip to the database before it completes: the database decides first, then
+money and items change hands together. If the database refuses or fails, nothing has moved. If the player can't
+complete the trade any more, because they left or spent the money meanwhile, it is taken back out of the market. One trade per player runs at a time, so a double click can't spend the same
 quote twice.
 
 ```yaml
@@ -648,6 +662,31 @@ engine:
   tick-interval-seconds: 60      # mean reversion + stat roll
   history-interval-seconds: 300  # price snapshot for graphs
 ```
+
+---
+
+## With RoyalSkyblock
+
+Without RoyalSkyblock every player has one set of orders, and there is nothing to set up. With it, everything goes by
+the profile a player is on. That also needs no setting, only RoyalSkyblock 2026.52.2 or newer.
+
+- Orders, their items and coins, and `/bz history` are those of the active profile. Trades from before the update show on
+  every profile until the trade log drops them. `/bz admin history` and `/bz admin orders` show all profiles.
+- What a player trades is paid to and taken from the profile they started on. If they have left it by the time the
+  trade is done, the items or coins wait and are handed over when they are back on it.
+- Changing profile waits a moment while a trade is going through, and closes the bazaar's menus and text prompts.
+- A coop member who leaves takes their orders along; what belongs to a deleted profile is deleted with it.
+- **While RoyalSkyblock is switched off, missing or too old, the bazaar is closed.** Nobody can tell then which profile a
+  player is on. The console says what is wrong.
+
+**Adding RoyalSkyblock to a running server.** Orders and kept items from before go to the oldest profile each player owns
+that isn't Ironman, when they next join. A player with nothing but Ironman profiles keeps them waiting until they make
+another one. `/bz admin old-data` lists who still has some. A copy of the database (SQLite) or of the changed tables
+(MySQL) is made before the first move.
+
+**Removing RoyalSkyblock for good.** The bazaar stays closed until you confirm it with
+`/bz admin skyblock-removed confirm` and restart. This counts for all Royal plugins of the server. What players had on
+profiles stays stored and hidden; `/bz admin hand-back <player> <profile>` gives it back.
 
 ---
 
@@ -674,7 +713,8 @@ engine:
   `command-aliases` labels now report `bazaar` as an alias, so those see `/shop` as `/bazaar` too.
 - **Quests, skills and other plugins** — with libreforge (any Auxilor plugin) there are two triggers,
   `bazaar_buy` and `bazaar_sell`: `text` is the item id, `value` the amount, `alt_value` the coins and
-  `item` the item. Other plugins can listen to `BazaarTradeEvent`, or cancel `BazaarPreTradeEvent`.
+  `item` the item. Other plugins can listen to `BazaarTradeEvent`, or cancel `BazaarPreTradeEvent`. With RoyalSkyblock,
+  `BazaarTradeEvent#getProfileId` is the profile the player traded on; the triggers only fire while they are on it.
 - **PlaceholderAPI** — `%royalbazaar_buy_<itemId>%`, `%royalbazaar_sell_<itemId>%`,
   `%royalbazaar_mid_<itemId>%` in the economy's own format, and `%royalbazaar_buyprice_<itemId>%`,
   `%royalbazaar_sellprice_<itemId>%`, `%royalbazaar_midprice_<itemId>%` as the plain number the menus show
@@ -713,7 +753,7 @@ Java 21, Maven. Versioning is `year.week.revision` (e.g. `2026.28.0`), matching 
 ### Upgrading
 
 Back up the database first: once this version has opened it, older versions refuse to start on it. Servers that share
-one database are updated together.
+one database are all stopped first and then updated together.
 
 The database is upgraded in place on first start: existing prices are kept, and `rb_state` gains
 `frozen` and `version` columns. `engine.flush-interval-seconds` is no longer used (a trade is written

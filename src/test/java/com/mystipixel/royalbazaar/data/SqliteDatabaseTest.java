@@ -38,7 +38,7 @@ class SqliteDatabaseTest extends DatabaseScenarios {
             assertEquals(16, row.midYesterday(), 1e-9);
             assertFalse(row.frozen());
             assertEquals(0, row.version());
-            assertTrue(upgraded.trade(WHEAT, com.mystipixel.royalbazaar.market.TradeSide.BUY, 1, 17.5, PLAYER, 18).ok());
+            assertTrue(upgraded.trade(WHEAT, com.mystipixel.royalbazaar.market.TradeSide.BUY, 1, 17.5, PLAYER, null, 18).ok());
         } finally {
             upgraded.close();
         }
@@ -79,8 +79,8 @@ class SqliteDatabaseTest extends DatabaseScenarios {
         }
         a = open();
         b = open();
-        var kept = a.takeReturns(seller, java.util.UUID.randomUUID(), stack -> { });
-        assertEquals(1, kept.size(), "any profile gets what was kept before profiles were recorded");
+        var kept = a.takeReturns(seller, null, stack -> { });
+        assertEquals(1, kept.size());
         assertNull(kept.getFirst().profile());
     }
 
@@ -101,6 +101,25 @@ class SqliteDatabaseTest extends DatabaseScenarios {
         assertEquals(12.5, row(a, WHEAT).mid(), 1e-9);
         assertEquals(List.of(), b.orders().open());
         assertTrue(hasIndex(a, "rb_orders", "idx_rb_orders_status"));
+    }
+
+    @Test
+    void aVersionSixDatabaseGetsTheTradeRecords() throws Exception {
+        a.close();
+        b.close();
+        String url = "jdbc:sqlite:" + dataFolder.resolve("shared.db").toAbsolutePath();
+        try (Connection c = DriverManager.getConnection(url); Statement st = c.createStatement()) {
+            st.executeUpdate("DROP TABLE rb_trade_moves");
+            st.executeUpdate("DROP TABLE rb_trade_checks");
+            st.executeUpdate("UPDATE rb_schema_version SET version = 6");
+        }
+        a = open();
+        b = open();
+        assertEquals(List.of(), b.trades().checks(PLAYER));
+        assertTrue(hasIndex(a, "rb_trade_moves", "idx_rb_trade_moves_player"));
+        a.addReturns(PLAYER, List.of(BazaarDatabase.PendingReturn.ofCoins("minecraft:wheat", 3, null)));
+        assertEquals(3, a.takeReturns(PLAYER, null, new TradeStore.Begin("a", "run", 1, TradeStore.Items.STORAGE_TOOK),
+                stack -> { }).coins());
     }
 
     @Test
