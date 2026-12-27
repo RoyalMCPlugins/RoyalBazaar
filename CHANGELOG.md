@@ -1,3 +1,33 @@
+## 2026.52.4 - 2026-12-26
+
+### Before you update
+- **Back up first.** Copy `plugins/RoyalBazaar/` and your database. The database is upgraded at the first start, and older versions refuse to open it afterwards. To go back, you need this backup. On MySQL, the database user needs the rights `CREATE`, `ALTER`, `INDEX` and `DROP`.
+- Servers that share one MySQL database: stop **all** of them, update them together, then start them. If some of them run without RoyalSkyblock, start those first.
+- **With RoyalSkyblock you need version 2026.52.2 or newer.** We recommend updating to 2026.52.4 at the same time. With an older one, or while RoyalSkyblock is missing or not running, trading and orders are closed and the console says why.
+- With RoyalSkyblock, orders stay on the profile that made them. Trades from before the update show in `/bz history` on every profile, new ones only on their own.
+- Orders and kept items from before RoyalSkyblock was added move once to the player's oldest own profile that is not Ironman, when they join. On MySQL this starts about five minutes after the update, and those players wait until then. Players with only Ironman profiles get them once they have another profile.
+- If the console says that old data is not moved by itself, staff do it. `/bz admin old-data` lists the players, `/bz admin old-data <player>` moves one.
+- Without RoyalSkyblock, everything still belongs to the player.
+- There are no new settings, and your menu files are not changed.
+
+**If you remove RoyalSkyblock for good:** the bazaar stays closed until staff run `/bz admin skyblock-removed confirm` and restart the server. This counts for all Royal plugins on that server. **Only confirm when no server on that database runs RoyalSkyblock any more.** After that, `/bz admin hand-back <player>` lists the profiles where a player still has something, and `/bz admin hand-back <player> <profile>` gives it back. It is refused until the removal is confirmed.
+
+### Features
+- With RoyalSkyblock, `/bz history` shows the trades of the profile the player is on. `/bz admin history` and `/bz admin orders` still show all profiles.
+- When a coop member leaves, their orders and kept items go where the rest of their things go. When a profile is deleted, its orders and kept items are deleted with it.
+- Bazaar menus and text prompts close when a player changes profile.
+- `/bz admin orders <player>` also lists trades that staff have to decide. `/bz admin order-settle <id> <done|undo>` settles them, and the list shows what each answer pays or takes.
+- Reports to EconGuard name the profile that traded. This needs EconGuard 2026.52.2.
+- For developers: `BazaarTradeEvent#getProfileId` is the profile the player traded on.
+
+### Fixes
+- After a crash, trades are checked when the player is back, and they can trade again a moment later. If the plugin cannot tell how a trade ended, it asks staff in the console.
+- Trades are handled more safely, also when the database cannot be reached for a moment.
+
+### Not tested
+- Economy plugins that limit how much money a player can hold.
+- MariaDB on a running server. We tested with MySQL 8.4.
+
 ## 2026.52.3 - 2026-12-25
 
 ### Before you update
