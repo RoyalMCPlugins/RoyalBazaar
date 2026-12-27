@@ -682,11 +682,15 @@ the profile a player is on. That also needs no setting, only RoyalSkyblock 2026.
 **Adding RoyalSkyblock to a running server.** Orders and kept items from before go to the oldest profile each player owns
 that isn't Ironman, when they next join. A player with nothing but Ironman profiles keeps them waiting until they make
 another one. `/bz admin old-data` lists who still has some. A copy of the database (SQLite) or of the changed tables
-(MySQL) is made before the first move.
+(MySQL) is made before the first move. With MySQL nothing moves in the first five minutes after RoyalBazaar first uses the
+database with this version or a newer one. Sometimes nothing moves by itself, for example when a server without
+RoyalSkyblock used the same MySQL database in the last 30 days: the console says so, and staff move each player's with
+`/bz admin old-data <player>`.
 
 **Removing RoyalSkyblock for good.** The bazaar stays closed until you confirm it with
 `/bz admin skyblock-removed confirm` and restart. This counts for all Royal plugins of the server. What players had on
-profiles stays stored and hidden; `/bz admin hand-back <player> <profile>` gives it back.
+profiles stays stored and hidden; `/bz admin hand-back <player> <profile>` gives it back. **Only confirm when no server
+on that database runs RoyalSkyblock any more.**
 
 ---
 
