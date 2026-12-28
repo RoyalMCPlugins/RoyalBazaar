@@ -1,3 +1,12 @@
+## 2026.52.5 - 2026-12-27
+
+### Before you update
+- **If you use RoyalItems, update it to 2026.52.4 at the same time.** An older one that writes its name and lore on items makes them something the bazaar doesn't buy. No settings or database tables change.
+
+### Changes
+- A listing of a vanilla item takes the plain item, and buyers get plain items. RoyalItems 2026.52.4 only shows its lines and doesn't write on items any more, so nothing looks different to players.
+- Items that an older RoyalItems wrote on can't be sold any more. The [RoyalItems upgrade notes](https://github.com/RoyalMCPlugins/RoyalItems/blob/main/UPGRADING.md) say how to clean them before you update.
+
 ## 2026.52.4 - 2026-12-26
 
 ### Before you update
