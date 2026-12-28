@@ -602,7 +602,7 @@ class BazaarServiceTest {
     @Test
     void buyOfAnItemThatNoLongerResolvesIsRefusedNotThrown() {
         when(guard.allow(any(), any(), anyString(), anyLong(), anyDouble())).thenReturn(true);
-        when(eco.create(item.id(), 1)).thenReturn(null);
+        when(eco.resolve(item.id(), 1)).thenReturn(null);
         TradeResult result = await(service.buy(player, item.id(), 5));
         assertEquals(TradeResult.Status.DISABLED, result.status());
         verifyNoInteractions(vault);
@@ -624,7 +624,6 @@ class BazaarServiceTest {
         ItemStack prototype = mock(ItemStack.class);
         when(prototype.getMaxStackSize()).thenReturn(64);
         when(eco.resolve(eq(item.id()), anyInt())).thenReturn(prototype);
-        when(eco.create(eq(item.id()), anyInt())).thenReturn(prototype);
         when(guard.allow(eq(player), eq(TradeSide.BUY), eq(item.id()), anyLong(), anyDouble())).thenReturn(true);
         when(vault.has(eq(player), anyDouble())).thenReturn(true);
         when(vault.withdraw(eq(player), anyDouble())).thenReturn(true);
@@ -1381,11 +1380,11 @@ class BazaarServiceTest {
         assertEquals(Double.toString(PricingEngine.buyPrice(buyOnly)), mixed.get("rbazaar_group_min_buy"));
     }
 
-    // a listing accepts plain and RoyalItems-dressed stacks alike, but delivered items merge with one kind only
+    // a listing can accept several kinds of stack (any goat horn), but delivered items merge with one kind only
     @Test
     void onlyStacksTheDeliveryMergesWithCountAsSpace() {
         readyToBuy(TradeMode.BOTH);
-        ItemStack delivered = eco.create(item.id(), 1);
+        ItemStack delivered = eco.resolve(item.id(), 1);
         ItemStack mergeable = stack(10, customMetadata);
         ItemStack accepted = stack(10, customMetadata);
         when(delivered.isSimilar(mergeable)).thenReturn(true);

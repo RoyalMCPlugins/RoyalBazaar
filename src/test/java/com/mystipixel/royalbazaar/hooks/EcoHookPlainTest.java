@@ -58,9 +58,8 @@ class EcoHookPlainTest {
         verify(items).ignoreDataFrom(Set.of("antidupepro"));
     }
 
-    // a RoyalItems-dressed stack is compared without its ignored marks
     @Test
-    void onlyIgnoredDataIsRemovedBeforeTheDressedComparison() {
+    void onlyIgnoredDataIsRemovedBeforeTheComparison() {
         PersistentDataContainer data = mock(PersistentDataContainer.class);
         when(data.getKeys()).thenReturn(Set.of(OWNER, CUSTOM));
         EcoHook.removeIgnoredData(data, Set.of("antidupepro"));

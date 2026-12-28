@@ -29,7 +29,7 @@ public final class EcoHook {
     private final Map<String, Optional<ItemStack>> componentItems = new ConcurrentHashMap<>();
     private final Map<String, Optional<Material>> vanillaMaterials = new ConcurrentHashMap<>();
     private volatile Set<String> ignoredDataNamespaces = Set.of();
-    // whether a stack is the plain vanilla item, also as RoyalItems dresses it
+    // whether a stack is the plain vanilla item
     private final RoyalItemsCheck items;
 
     public EcoHook() {
@@ -51,7 +51,7 @@ public final class EcoHook {
         items.ignoreDataFrom(namespaces);
     }
 
-    /** A fresh display stack for the id, or null if unknown. */
+    /** A fresh stack of the id, or null if unknown. */
     public ItemStack resolve(String id, int amount) {
         if (id.contains("[")) {
             ItemStack template = componentItem(id);
@@ -81,20 +81,6 @@ public final class EcoHook {
             }
         }
         return null;
-    }
-
-    /**
-     * The stack a buyer is handed: {@link #resolve}, dressed as RoyalItems would, so it merges with the stacks
-     * players already hold.
-     */
-    public ItemStack create(String id, int amount) {
-        ItemStack stack = resolve(id, amount);
-        if (stack == null || id.contains("[") || vanillaMaterial(id) == null) {
-            return stack;
-        }
-        ItemStack dressed = items.dress(stack);
-        dressed.setAmount(amount);      // the buyer pays for this many, whatever the dressing did
-        return dressed;
     }
 
     /** Vanilla ids match by material (plain stacks only), custom ids by eco. */
