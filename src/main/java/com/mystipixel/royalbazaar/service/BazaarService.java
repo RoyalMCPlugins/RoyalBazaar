@@ -427,7 +427,7 @@ public final class BazaarService {
 
     /** How many more of {@code itemId} fit in the player's inventory; 0 when the item can't be built. */
     public long room(Player player, String itemId) {
-        ItemStack prototype = eco.create(itemId, 1);
+        ItemStack prototype = eco.resolve(itemId, 1);
         return prototype == null ? 0 : spaceFor(player, prototype, Integer.MAX_VALUE);
     }
 
@@ -558,7 +558,7 @@ public final class BazaarService {
         }
         // clamp before pricing so cost and the (int) delivery below describe the same quantity
         amount = Math.min(amount, Integer.MAX_VALUE);
-        ItemStack prototype = eco.create(itemId, 1);
+        ItemStack prototype = eco.resolve(itemId, 1);
         if (prototype == null) {
             return failed(TradeResult.Status.DISABLED, TradeSide.BUY, itemId,
                     messages.get("trade.reasons.unavailable", "This item is currently unavailable."));
@@ -1684,7 +1684,7 @@ public final class BazaarService {
         int remaining = amount;
         while (remaining > 0) {
             int stackSize = Math.min(max, remaining);
-            ItemStack stack = eco.create(itemId, stackSize);
+            ItemStack stack = eco.resolve(itemId, stackSize);
             Map<Integer, ItemStack> overflow = player.getInventory().addItem(stack);
             for (ItemStack drop : overflow.values()) {
                 player.getWorld().dropItemNaturally(player.getLocation(), drop);

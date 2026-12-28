@@ -724,7 +724,7 @@ public final class OrderService {
             return List.of();
         }
         if (order.side() == TradeSide.BUY) {
-            ItemStack one = eco.create(order.itemId(), 1);
+            ItemStack one = eco.resolve(order.itemId(), 1);
             return one == null ? List.of() : List.of(new Pile(one, order.items()));
         }
         List<Pile> out = new ArrayList<>();

@@ -235,7 +235,7 @@ public final class RoyalBazaarPlugin extends JavaPlugin {
         getServer().getPluginManager().registerEvents(profiles, this);
         this.orderEngine = new OrderEngine(database, getLogger(), rows -> mainQueue.execute(() -> prices.acceptAll(rows)));
         getServer().getPluginManager().registerEvents(new OrderListener(orders), this);
-        service.sacks(new SacksHook(id -> eco.create(id, 1), getLogger()));
+        service.sacks(new SacksHook(id -> eco.resolve(id, 1), getLogger()));
         this.menus = new MenuManager(this, config.files(), config::currency);
         itemNames.reload(new File(getDataFolder(), "lang"), getLogger());
         this.gui = new GuiManager(menus, market, service, orders, eco, itemNames, messages);

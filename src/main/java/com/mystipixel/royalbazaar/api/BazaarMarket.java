@@ -112,8 +112,7 @@ public interface BazaarMarket {
     // -- Selling from another plugin's storage (RoyalSacks)
 
     /**
-     * The listing id this stack sells as, by the same match as selling from the inventory (RoyalItems-dressed
-     * vanilla stacks included), or null when nothing listed matches. Scans every listing: look ids up once.
+     * The listing id this stack sells as, by the same match as selling from the inventory, or null when nothing listed matches. Scans every listing: look ids up once.
      */
     String idOf(ItemStack stack);
 

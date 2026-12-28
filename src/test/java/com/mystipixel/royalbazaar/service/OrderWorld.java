@@ -326,7 +326,7 @@ final class OrderWorld {
         EcoHook eco = mock(EcoHook.class, withSettings().stubOnly());
         when(eco.matches(anyString(), any())).thenAnswer(i -> i.getArgument(1) != null);
         when(eco.countHeld(any(), anyString())).thenAnswer(i -> held());
-        when(eco.create(anyString(), anyInt())).thenAnswer(i -> stack("plain", i.getArgument(1)));
+        when(eco.resolve(anyString(), anyInt())).thenAnswer(i -> stack("plain", i.getArgument(1)));
         EconGuardHook guard = mock(EconGuardHook.class, withSettings().stubOnly());
         when(guard.allow(any(), any(), anyString(), anyLong(), anyDouble())).thenReturn(true);
         MessageManager messages = mock(MessageManager.class, withSettings().stubOnly());
