@@ -38,6 +38,10 @@
             <id>auxilor</id>
             <url>https://repo.auxilor.io/repository/maven-public/</url>
         </repository>
+        <repository>
+            <id>ecohub</id>
+            <url>https://ecohub.wiki/maven/api/</url>
+        </repository>
     </repositories>
 
     <dependencies>
@@ -59,15 +63,15 @@
             <version>2.11.6</version>
             <scope>provided</scope>
         </dependency>
-        <!-- eco platform: soft-dependency, resolved from the Auxilor repo (see <repositories>).
-             Compiled against for the Items lookup/match API; runtime guarded by isPluginEnabled("eco"). -->
+        <!-- eco, an optional plugin. It renamed every class in 2027.01 and took in libreforge, so the hooks are
+             compiled against the last versions before that and against the new one. Only the Old* and New* classes
+             in hooks/ may use them. -->
         <dependency>
             <groupId>com.willfp</groupId>
             <artifactId>eco</artifactId>
             <version>2026.28</version>
             <scope>provided</scope>
         </dependency>
-        <!-- For the bazaar_buy and bazaar_sell triggers; only LibreforgeTriggers may use it. -->
         <dependency>
             <groupId>com.willfp</groupId>
             <artifactId>libreforge</artifactId>
@@ -80,6 +84,12 @@
                     <artifactId>*</artifactId>
                 </exclusion>
             </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>wiki.ecohub</groupId>
+            <artifactId>eco</artifactId>
+            <version>2027.01</version>
+            <scope>provided</scope>
         </dependency>
         <!-- JDBC + pooling are loaded at runtime by Paper's library loader (see plugin.yml `libraries`),
              so they are only needed here for compilation. -->

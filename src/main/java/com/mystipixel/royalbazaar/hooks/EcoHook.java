@@ -1,7 +1,5 @@
 package com.mystipixel.royalbazaar.hooks;
 
-import com.willfp.eco.core.items.Items;
-import com.willfp.eco.core.items.TestableItem;
 import com.mystipixel.royalcommon.hooks.RoyalItemsCheck;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
@@ -10,6 +8,7 @@ import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.MusicInstrumentMeta;
 import org.bukkit.persistence.PersistentDataContainer;
+import org.bukkit.plugin.Plugin;
 
 import java.util.List;
 import java.util.Arrays;
@@ -17,32 +16,67 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * Item resolution. A bazaar id is an eco lookup key ({@code minecraft:diamond},
- * {@code ecoitem:enchanted_cobblestone}). eco types are only touched behind the {@link #present} guard,
- * so without eco the JVM never links {@code com.willfp.*} and this works vanilla-only.
+ * {@code ecoitem:enchanted_cobblestone}). Without eco this works vanilla-only. Only {@link OldEcoItems} and
+ * {@link NewEcoItems} name eco types.
  */
 public final class EcoHook {
 
-    private final boolean present;
+    private final Logger logger;
+    // null without an eco that can be used
+    private final EcoItems eco;
+    private volatile boolean warned;
     private final Map<String, Optional<ItemStack>> componentItems = new ConcurrentHashMap<>();
     private final Map<String, Optional<Material>> vanillaMaterials = new ConcurrentHashMap<>();
     private volatile Set<String> ignoredDataNamespaces = Set.of();
     // whether a stack is the plain vanilla item
     private final RoyalItemsCheck items;
 
-    public EcoHook() {
-        this(new RoyalItemsCheck());
+    public EcoHook(Logger logger) {
+        this(logger, new RoyalItemsCheck());
     }
 
-    EcoHook(RoyalItemsCheck items) {
+    EcoHook(Logger logger, RoyalItemsCheck items) {
+        this.logger = logger;
         this.items = items;
-        this.present = Bukkit.getPluginManager().isPluginEnabled("eco");
+        boolean installed = Bukkit.getPluginManager().isPluginEnabled("eco");
+        this.eco = installed ? EcoItems.pick() : null;
+        if (installed && eco == null) {
+            logger.warning(unsupported());
+        }
     }
 
     public boolean isPresent() {
-        return present;
+        return eco != null;
+    }
+
+    // Any eco API hiccup must never break a trade or a menu.
+    private <T> T ask(Function<EcoItems, T> question, T otherwise) {
+        if (eco == null) {
+            return otherwise;
+        }
+        try {
+            return question.apply(eco);
+        } catch (LinkageError changed) {
+            if (!warned) {
+                warned = true;
+                logger.log(Level.WARNING, unsupported(), changed);
+            }
+            return otherwise;
+        } catch (RuntimeException ignored) {
+            return otherwise;
+        }
+    }
+
+    private static String unsupported() {
+        Plugin eco = Bukkit.getPluginManager().getPlugin("eco");
+        return "RoyalBazaar can't work with this version of eco (" + (eco == null ? "?" : eco.getPluginMeta().getVersion())
+                + "), so listings of its custom items cannot be traded.";
     }
 
     /** Data namespaces that never make a stack non-plain (trading.ignored-data-namespaces). */
@@ -67,18 +101,12 @@ public final class EcoHook {
         if (vanilla != null) {
             return new ItemStack(vanilla, amount);
         }
-        if (present) {
-            try {
-                TestableItem test = Items.lookup(id);
-                ItemStack item = test.getItem();
-                if (item != null && !item.getType().isAir()) {
-                    item = item.clone();
-                    item.setAmount(amount);
-                    return item;
-                }
-            } catch (Throwable ignored) {
-                // unknown id
-            }
+        EcoItems.Item custom = customItem(id);
+        ItemStack item = custom == null ? null : ask(eco -> custom.example(), null);
+        if (item != null && !item.getType().isAir()) {
+            item = item.clone();
+            item.setAmount(amount);
+            return item;
         }
         return null;
     }
@@ -99,25 +127,10 @@ public final class EcoHook {
             }
             // A custom eco item can sit on the same material (e.g. enchanted_wheat on WHEAT);
             // don't let it be sold as the plain vanilla item.
-            if (present) {
-                try {
-                    if (Items.isCustomItem(stack)) {
-                        return false;
-                    }
-                } catch (Throwable ignored) {
-                    // treat as vanilla
-                }
-            }
-            return true;
+            return !ask(eco -> eco.isCustom(stack), false);
         }
-        if (present) {
-            try {
-                return Items.lookup(id).matches(stack);
-            } catch (Throwable ignored) {
-                // unknown id
-            }
-        }
-        return false;
+        EcoItems.Item custom = customItem(id);
+        return custom != null && matchesCustom(custom, stack);
     }
 
     // Goats drop horns of eight kinds, and one listing buys them all.
@@ -168,7 +181,7 @@ public final class EcoHook {
             return total;
         }
         Material vanilla = vanillaMaterial(id);
-        TestableItem custom = vanilla == null ? customItem(id) : null;
+        EcoItems.Item custom = vanilla == null ? customItem(id) : null;
         if (vanilla == null && custom == null) {
             return 0;
         }
@@ -204,23 +217,12 @@ public final class EcoHook {
     }
 
     // looked up once per count rather than once per slot
-    private TestableItem customItem(String id) {
-        if (!present) {
-            return null;
-        }
-        try {
-            return Items.lookup(id);
-        } catch (Throwable ignored) {
-            return null; // unknown id
-        }
+    private EcoItems.Item customItem(String id) {
+        return ask(eco -> eco.lookup(id), null);
     }
 
-    private static boolean matchesCustom(TestableItem custom, ItemStack stack) {
-        try {
-            return custom.matches(stack);
-        } catch (Throwable ignored) {
-            return false;
-        }
+    private boolean matchesCustom(EcoItems.Item custom, ItemStack stack) {
+        return ask(eco -> custom.matches(stack), false);
     }
 
     // Material.matchMaterial upper-cases and runs two regex replaces; ids are few and fixed, so remember them
