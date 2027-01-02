@@ -130,7 +130,7 @@ public final class RoyalBazaarPlugin extends JavaPlugin {
         this.messages = new com.mystipixel.royalbazaar.message.MessageManager(this, config.files(), config::currency);
         this.vault = new VaultHook(this);
 
-        this.eco = new EcoHook();
+        this.eco = new EcoHook(getLogger());
         eco.setIgnoredDataNamespaces(config.ignoredDataNamespaces());
         MenuTemplate.EcoHookHolder.set(eco);
         if (eco.isPresent()) {

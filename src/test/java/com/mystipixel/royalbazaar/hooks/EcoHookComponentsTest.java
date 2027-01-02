@@ -10,6 +10,8 @@ import org.bukkit.plugin.PluginManager;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 
+import java.util.logging.Logger;
+
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
@@ -40,7 +42,7 @@ class EcoHookComponentsTest {
         try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class)) {
             bukkit.when(Bukkit::getPluginManager).thenReturn(plugins);
             bukkit.when(Bukkit::getItemFactory).thenReturn(factory);
-            EcoHook hook = new EcoHook();
+            EcoHook hook = new EcoHook(Logger.getLogger("test"));
             assertSame(purchase, hook.resolve(ID, 2));
             verify(purchase).setAmount(2);
             verify(template, never()).setAmount(anyInt());
@@ -62,7 +64,7 @@ class EcoHookComponentsTest {
         try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class)) {
             bukkit.when(Bukkit::getPluginManager).thenReturn(plugins);
             bukkit.when(Bukkit::getItemFactory).thenReturn(factory);
-            EcoHook hook = new EcoHook();
+            EcoHook hook = new EcoHook(Logger.getLogger("test"));
             assertNull(hook.resolve(ID, 1));
             assertFalse(hook.matches(ID, potion));
         }
