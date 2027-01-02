@@ -1,3 +1,16 @@
+## 2026.53.0 - 2027-01-02
+
+RoyalBazaar now works with the new eco.
+
+**eco is optional.** This version works with eco 2027.01 and newer, with the older eco versions, and without eco. With RoyalBazaar 2026.52.5 and older, custom items and the triggers stop working on eco 2027.01.
+
+### Before you update
+- Replace the jar. No settings or data change.
+- Going to eco 2027.01? Update RoyalBazaar before eco or together with it.
+
+### Features
+- Custom items and the triggers `bazaar_buy` and `bazaar_sell` work with eco 2027.01.
+
 ## 2026.52.5 - 2026-12-27
 
 ### Before you update
